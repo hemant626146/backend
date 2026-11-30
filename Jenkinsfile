@@ -3,7 +3,7 @@
 //
 //  Flow (ACTION = deploy):
 //    Checkout → Prepare → Install deps → [Unit tests | Dependency audit | Dockerfile lint]
-//      → Build image → Image security scan → (Approval) → Deploy & Verify
+//      → Build image → Image security scan → (Approval) → Rolling deploy (backend, backend-2) & Verify
 //      → Promote to "latest" → Cleanup old images
 //
 //  Flow (ACTION = rollback):
@@ -16,28 +16,49 @@
 // [CONCEPT] Helper functions – plain Groovy defined outside the pipeline{} block.
 // They keep the stages short and let several stages reuse the same logic.
 
-// Start the backend container from a given image tag using docker compose.
-def deployBackend(String tag) {
-    echo "Deploying ${env.IMAGE}:${tag}"
-    sh "BACKEND_TAG=${tag} ${env.COMPOSE} up -d backend"
-}
+// The backend runs as TWO containers behind the nginx gateway (load balanced).
+def backendInstances() { return ['backend', 'backend-2'] }
 
-// Wait until Docker reports the container "healthy" (uses the HEALTHCHECK in
-// the Dockerfile), then call the API from outside the container as a 2nd check.
-def verifyBackend() {
-    sh '''
-      for i in $(seq 1 30); do
-        # "none" = image has no HEALTHCHECK (older builds) → rely on the curl check below
-        status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' backend 2>/dev/null || echo missing)
-        echo "attempt $i/30 – container health: $status"
-        [ "$status" = "healthy" ] || [ "$status" = "none" ] && break
-        if [ "$i" = "30" ]; then docker logs --tail 50 backend; exit 1; fi
+// Wait until Docker reports a container "healthy" (HEALTHCHECK in the Dockerfile).
+def waitHealthy(String c) {
+    sh """
+      for i in \$(seq 1 30); do
+        # "none" = image has no HEALTHCHECK (older builds) → rely on the curl checks
+        status=\$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${c} 2>/dev/null || echo missing)
+        echo "${c}: attempt \$i/30 – \$status"
+        if [ "\$status" = healthy ] || [ "\$status" = none ]; then exit 0; fi
         sleep 3
       done
-      echo "External check:"
-      curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://localhost:3000/api/health
+      docker logs --tail 50 ${c}; exit 1
+    """
+}
+
+// [CONCEPT] Rolling update – replace ONE instance at a time and wait until it is
+// healthy before touching the next. The gateway keeps sending traffic to the
+// instance that is still up, so users see zero failed requests.
+def deployBackend(String tag) {
+    for (svc in backendInstances()) {
+        echo "Rolling update: ${svc} → ${env.IMAGE}:${tag}"
+        sh "BACKEND_TAG=${tag} ${env.COMPOSE} up -d ${svc}"
+        waitHealthy(svc)
+    }
+}
+
+// Verify every instance, then test the API directly AND through the gateway.
+def verifyBackend() {
+    for (svc in backendInstances()) { waitHealthy(svc) }
+    sh '''
+      echo "Direct check (127.0.0.1:3000 → backend):"
+      curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/api/health
       echo
-      curl -fsS http://localhost:3000/api/employees > /dev/null && echo "GET /api/employees OK"
+      curl -fsS http://127.0.0.1:3000/api/employees > /dev/null && echo "GET /api/employees OK"
+
+      if docker ps --format '{{.Names}}' | grep -qx gateway; then
+        echo "Through the HTTPS gateway – X-Upstream shows which instance answered:"
+        for i in 1 2 3 4; do
+          curl -kfsS -o /dev/null -w '  %{http_code} via %header{x-upstream}\\n' https://127.0.0.1:9443/api/health
+        done
+      fi
     '''
 }
 
@@ -103,7 +124,7 @@ pipeline {
                   echo "Action      : $ACTION"
                   echo "Commit      : $GIT_COMMIT"
                   echo "Image tag   : $IMAGE_TAG"
-                  echo "Running now : $(docker inspect -f '{{.Config.Image}}' backend 2>/dev/null || echo none)"
+                  echo "Running now : $(docker inspect -f '{{.Config.Image}}' backend 2>/dev/null || echo none), $(docker inspect -f '{{.Config.Image}}' backend-2 2>/dev/null || echo none)"
                   docker --version
                   docker compose version
                 '''
@@ -326,7 +347,7 @@ pipeline {
                 currentBuild.description = "image: ${env.IMAGE}:${env.IMAGE_TAG ?: '-'}"
             }
         }
-        success  { echo "✅ Backend ${env.IMAGE_TAG} is live on http://localhost:3000" }
+        success  { echo "✅ Backend ${env.IMAGE_TAG} is live – https://localhost:9443/api/health" }
         unstable { echo "⚠️  Deployed, but some checks reported warnings – see yellow stages" }
         failure  { echo "❌ Pipeline failed – see the red stage above" }
         // [CONCEPT] cleanWs – delete the workspace so the next build starts clean
