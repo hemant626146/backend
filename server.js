@@ -1,0 +1,15 @@
+const express = require('express');
+const { Pool } = require('pg');
+const app = express();
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+app.use(express.json());
+const valid = b => typeof b?.name === 'string' && b.name.trim() && typeof b?.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email);
+const route = fn => (req,res,next) => Promise.resolve(fn(req,res)).catch(next);
+app.get('/api/health',route(async (_,res)=>{await pool.query('SELECT 1');res.json({status:'ok'});}));
+app.get('/api/employees',route(async (_,res)=>res.json((await pool.query('SELECT * FROM employees ORDER BY id')).rows)));
+app.post('/api/employees',route(async (req,res)=>{if(!valid(req.body)) return res.status(400).json({error:'Valid name and email required'});const {name,email}=req.body;res.status(201).json((await pool.query('INSERT INTO employees(name,email) VALUES($1,$2) RETURNING *',[name.trim(),email.trim()])).rows[0]);}));
+app.put('/api/employees/:id',route(async (req,res)=>{if(!valid(req.body)) return res.status(400).json({error:'Valid name and email required'});const {name,email}=req.body;const r=await pool.query('UPDATE employees SET name=$1,email=$2 WHERE id=$3 RETURNING *',[name.trim(),email.trim(),req.params.id]);res.status(r.rowCount?200:404).json(r.rows[0]||{error:'Not found'});}));
+app.delete('/api/employees/:id',route(async (req,res)=>{const r=await pool.query('DELETE FROM employees WHERE id=$1',[req.params.id]);res.status(r.rowCount?204:404).end();}));
+app.use((err,req,res,next)=>{console.error(err.message);res.status(err.code==='23505'?409:err.code==='22P02'?400:500).json({error:err.code==='23505'?'Email already exists': 'Request failed'});});
+if(require.main===module) app.listen(5000,'0.0.0.0');
+module.exports={app,valid};
